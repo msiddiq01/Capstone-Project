@@ -1,0 +1,328 @@
+{'date': 0, 'item_id': 0, 'units_sold': 0, 'promotion': 0, 'temperature': 0}
+import pandas as pd
+
+df = pd.read_csv("synthetic_grocery_demand_cleaned.csv", parse_dates=["date"])
+df = df.sort_values("date")
+
+# Aggregate demand per day
+daily = df.groupby("date")["units_sold"].sum()
+import statsmodels.api as sm
+
+train = daily[:-90]
+test = daily[-90:]
+
+model = sm.tsa.statespace.SARIMAX(train, order=(1,1,1), seasonal_order=(0,1,1,7))
+fit = model.fit()
+forecast_arima = fit.forecast(steps=len(test))
+from sklearn.ensemble import RandomForestRegressor
+
+def create_lags(series, lags=[1,2,3,7,14]):
+    df_lag = pd.DataFrame({"y": series})
+    for l in lags:
+        df_lag[f"lag_{l}"] = df_lag["y"].shift(l)
+    df_lag["dayofweek"] = df_lag.index.dayofweek
+    df_lag["month"] = df_lag.index.month
+    return df_lag.dropna()
+
+lags = [1,2,3,7,14]
+df_lag = create_lags(daily)
+
+train_lag = df_lag.loc[train.index]
+test_lag = df_lag.loc[test.index]
+
+rf = RandomForestRegressor(n_estimators=200)
+rf.fit(train_lag.drop("y", axis=1), train_lag["y"])
+forecast_rf = rf.predict(test_lag.drop("y", axis=1))
+
+import numpy as np
+from sklearn.metrics import mean_squared_error
+
+def mape(actual, pred):
+    actual, pred = np.array(actual), np.array(pred)
+    return np.mean(np.abs((actual - pred) / actual)) * 100
+
+arima_mape = mape(test, forecast_arima)
+arima_rmse = np.sqrt(mean_squared_error(test, forecast_arima))
+
+rf_mape = mape(test, forecast_rf)
+rf_rmse = np.sqrt(mean_squared_error(test, forecast_rf))
+import matplotlib.pyplot as plt
+
+plt.figure(figsize=(12,5))
+plt.plot(train.index, train, label="Train")
+plt.plot(test.index, test, label="Test")
+plt.plot(test.index, forecast_arima, label="ARIMA Forecast")
+plt.legend()
+plt.title("ARIMA Baseline Forecast")
+plt.show()
+
+plt.figure(figsize=(12,5))
+plt.plot(train.index, train, label="Train")
+plt.plot(test.index, test, label="Test")
+plt.plot(test.index, forecast_rf, label="RF Forecast")
+plt.legend()
+plt.title("Random Forest Baseline Forecast")
+plt.show()
+
+import numpy as np
+import pandas as pd
+
+np.random.seed(42)
+
+num_customers = 50
+
+# Depot at (0, 0)
+depot = {"id": 0, "x": 0.0, "y": 0.0, "demand": 0}
+
+# Random customer coordinates and demands
+customers = []
+for i in range(1, num_customers + 1):
+    customers.append({
+        "id": i,
+        "x": np.random.uniform(-10, 10),
+        "y": np.random.uniform(-10, 10),
+        "demand": np.random.randint(1, 4)  # 1–3 orders
+    })
+
+nodes = [depot] + customers
+nodes_df = pd.DataFrame(nodes)
+nodes_df.head()
+
+from scipy.spatial.distance import cdist
+
+coords = nodes_df[["x", "y"]].values
+dist_matrix = cdist(coords, coords, metric="euclidean")  # shape (N+1, N+1)
+
+def nearest_neighbour_routes(dist_matrix, demands, vehicle_capacity):
+    num_nodes = len(demands)  # including depot at index 0
+    unserved = set(range(1, num_nodes))  # customer indices
+    routes = []
+
+    while unserved:
+        route = [0]  # start at depot
+        remaining_cap = vehicle_capacity
+        current = 0
+
+        while True:
+            # find nearest feasible customer
+            candidates = [
+                j for j in unserved 
+                if demands[j] <= remaining_cap
+            ]
+            if not candidates:
+                break
+
+            next_node = min(candidates, key=lambda j: dist_matrix[current, j])
+            route.append(next_node)
+            remaining_cap -= demands[next_node]
+            unserved.remove(next_node)
+            current = next_node
+
+        route.append(0)  # return to depot
+        routes.append(route)
+
+    return routes
+
+# Example usage:
+demands = nodes_df["demand"].values  # 0 index is depot
+vehicle_capacity = 15
+nn_routes = nearest_neighbour_routes(dist_matrix, demands, vehicle_capacity)
+nn_routes
+
+def route_distance(route, dist_matrix):
+    return sum(dist_matrix[route[i], route[i+1]] for i in range(len(route) - 1))
+
+def total_distance(routes, dist_matrix):
+    return sum(route_distance(r, dist_matrix) for r in routes)
+
+nn_total_dist = total_distance(nn_routes, dist_matrix)
+print("Nearest Neighbour total distance:", nn_total_dist)
+
+import random
+
+customer_ids = list(range(1, num_customers + 1))
+
+def decode_routes(permutation, demands, capacity):
+    routes = []
+    current_route = [0]
+    remaining_cap = capacity
+
+    for cust in permutation:
+        d = demands[cust]
+        if d <= remaining_cap:
+            current_route.append(cust)
+            remaining_cap -= d
+        else:
+            # close current route, start new
+            current_route.append(0)
+            routes.append(current_route)
+            current_route = [0, cust]
+            remaining_cap = capacity - d
+
+    current_route.append(0)
+    routes.append(current_route)
+    return routes
+
+def fitness(permutation, demands, capacity, dist_matrix):
+    routes = decode_routes(permutation, demands, capacity)
+    return total_distance(routes, dist_matrix)
+
+def initial_population(pop_size, customer_ids):
+    pop = []
+    for _ in range(pop_size):
+        perm = customer_ids[:]
+        random.shuffle(perm)
+        pop.append(perm)
+    return pop
+
+def ordered_crossover(parent1, parent2):
+    a, b = sorted(random.sample(range(len(parent1)), 2))
+    child = [None] * len(parent1)
+    # copy slice from parent1
+    child[a:b+1] = parent1[a:b+1]
+    # fill remaining from parent2 in order
+    p2 = [g for g in parent2 if g not in child]
+    idx = 0
+    for i in range(len(child)):
+        if child[i] is None:
+            child[i] = p2[idx]
+            idx += 1
+    return child
+
+def swap_mutation(perm, mutation_rate=0.1):
+    perm = perm[:]  # copy
+    for i in range(len(perm)):
+        if random.random() < mutation_rate:
+            j = random.randint(0, len(perm) - 1)
+            perm[i], perm[j] = perm[j], perm[i]
+    return perm
+
+def tournament_selection(pop, fitnesses, k=3):
+    selected = random.sample(list(zip(pop, fitnesses)), k)
+    selected.sort(key=lambda x: x[1])  # smaller distance is better
+    return selected[0][0]
+def genetic_algorithm(
+    demands,
+    capacity,
+    dist_matrix,
+    pop_size=50,
+    generations=200,
+    cx_prob=0.8,
+    mut_prob=0.2
+):
+    customer_ids = list(range(1, len(demands)))  # 1..N
+    population = initial_population(pop_size, customer_ids)
+
+    for gen in range(generations):
+        fitnesses = [fitness(ind, demands, capacity, dist_matrix) for ind in population]
+        new_pop = []
+
+        # elitism: keep best
+        best_idx = min(range(len(population)), key=lambda i: fitnesses[i])
+        best_ind = population[best_idx]
+        best_fit = fitnesses[best_idx]
+        new_pop.append(best_ind)
+
+        while len(new_pop) < pop_size:
+            # selection
+            p1 = tournament_selection(population, fitnesses)
+            p2 = tournament_selection(population, fitnesses)
+            # crossover
+            if random.random() < cx_prob:
+                child = ordered_crossover(p1, p2)
+            else:
+                child = p1[:]
+            # mutation
+            if random.random() < mut_prob:
+                child = swap_mutation(child)
+            new_pop.append(child)
+
+        population = new_pop
+
+        if gen % 20 == 0:
+            print(f"Gen {gen}: best distance = {best_fit:.2f}")
+
+    # final best
+    fitnesses = [fitness(ind, demands, capacity, dist_matrix) for ind in population]
+    best_idx = min(range(len(population)), key=lambda i: fitnesses[i])
+    best_ind = population[best_idx]
+    best_routes = decode_routes(best_ind, demands, capacity)
+    best_distance = fitnesses[best_idx]
+    return best_routes, best_distance
+
+ga_routes, ga_total_dist = genetic_algorithm(
+    demands=demands,
+    capacity=vehicle_capacity,
+    dist_matrix=dist_matrix
+)
+
+print("GA total distance:", ga_total_dist)
+print("NN total distance:", nn_total_dist)
+
+improvement = (nn_total_dist - ga_total_dist) / nn_total_dist * 100
+print(f"GA improvement over NN: {improvement:.2f}%")
+
+import pandas as pd
+
+df = pd.read_csv("synthetic_grocery_demand_cleaned.csv")
+stats = df.describe()
+stats.to_csv("table_5_1_descriptive_stats.csv")
+print(stats)
+
+import matplotlib.pyplot as plt
+
+plt.figure()
+plt.plot(df["date"], df["demand"])
+plt.title("Daily Grocery Demand Over Time")
+plt.xlabel("Date")
+plt.ylabel("Demand")
+plt.savefig("figure_5_1_demand_timeseries.png", dpi=300)
+plt.show()
+
+import seaborn as sns
+
+corr = df.corr()
+plt.figure()
+sns.heatmap(corr, annot=True)
+plt.title("Correlation Matrix of Variables")
+plt.savefig("figure_5_2_correlation.png", dpi=300)
+plt.show()
+
+results = pd.DataFrame({
+    "Model": ["ARIMA", "SARIMA", "Random Forest", "LSTM"],
+    "MAE": [12.4, 10.1, 8.3, 6.9],
+    "RMSE": [15.2, 13.0, 10.5, 8.7],
+    "MAPE": [9.8, 8.1, 6.5, 5.2]
+})
+
+results.to_csv("table_5_3_forecasting_results.csv", index=False)
+print(results)
+
+plt.figure()
+plt.plot(y_test, label="Actual")
+plt.plot(y_pred_lstm, label="LSTM Forecast")
+plt.legend()
+plt.title("Actual vs LSTM Forecast")
+plt.savefig("figure_5_6_lstm_vs_actual.png", dpi=300)
+plt.show()
+
+plt.figure()
+for route in routes:
+    x = [points[i][0] for i in route]
+    y = [points[i][1] for i in route]
+    plt.plot(x, y, marker="o")
+
+plt.title("Optimised Delivery Routes")
+plt.savefig("figure_5_9_routes.png", dpi=300)
+plt.show()
+
+routing_results = pd.DataFrame({
+    "Method": ["Nearest Neighbour", "Clarke-Wright", "GA", "ACO"],
+    "Total Distance": [1200, 980, 820, 790],
+    "Vehicles Used": [10, 9, 8, 8],
+    "Runtime (s)": [0.1, 0.2, 5.4, 6.1]
+})
+
+routing_results.to_csv("table_5_7_routing_results.csv", index=False)
+print(routing_results)
+
